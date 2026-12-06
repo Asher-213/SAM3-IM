@@ -79,3 +79,6 @@ Thumbs.db
 # ---- 例外中的例外：必须放在最后，gitignore 是"后匹配者优先"----
 reports/ckpt_keys.json
 reports/model_keys.json
+
+# ---- 从服务器下载的临时对比目录 ----
+_from_server/
