@@ -75,3 +75,7 @@ Thumbs.db
 
 # ---- 例外：报告必须进仓库（体积极小、复现价值高）----
 !reports/*.json
+
+# ---- 例外中的例外：必须放在最后，gitignore 是"后匹配者优先"----
+reports/ckpt_keys.json
+reports/model_keys.json
