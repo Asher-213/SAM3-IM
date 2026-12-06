@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
+import numpy as np
 import torch
 import torch.utils.data
 import torchvision
@@ -80,6 +81,12 @@ class FindQuery:
     # Only for the PVS task
     input_points: Optional[torch.Tensor] = None
 
+    # Optional dense mask prompt, used as a *geometry* prompt (not as a target).
+    # Binary tensor of shape H x W (or 1 x H x W) at the original image resolution.
+    # It is consumed by the geometry encoder's mask branch, exactly like a box or
+    # a point would be, and can be combined with any text prompt.
+    input_mask: Optional[torch.Tensor] = None
+
     semantic_target: Optional[torch.Tensor] = None
 
     # pixel exhaustivity: true iff the union of all segments (including crowds)
@@ -92,6 +99,39 @@ class FindQuery:
 class FindQueryLoaded(FindQuery):
     # Must have default value since FindQuery has entries with default values
     inference_metadata: Optional[InferenceMetadata] = None
+
+
+def materialize_mask_prompt(raw, h: int, w: int) -> Optional[torch.Tensor]:
+    """把 loader 给的 mask 几何提示解码成 HxW float tensor。
+
+    支持三种形式：已解码的 tensor / ndarray、COCO RLE（dict 带 size+counts）、
+    以及可广播的二维数组。尺寸与原图不一致时用最近邻对齐。
+    """
+    if raw is None:
+        return None
+    if torch.is_tensor(raw):
+        m = raw.float()
+    elif isinstance(raw, dict) and "counts" in raw:
+        from pycocotools import mask as _mask_utils
+
+        counts = raw["counts"]
+        if isinstance(counts, str):
+            counts = counts.encode("utf-8")
+        size = raw.get("size", [h, w])
+        decoded = _mask_utils.decode({"size": size, "counts": counts})
+        m = torch.from_numpy(np.asarray(decoded)).float()
+    else:
+        m = torch.as_tensor(np.asarray(raw)).float()
+    while m.ndim > 2:
+        m = m.squeeze(0)
+    if m.ndim != 2:
+        raise ValueError(f"input_mask should be HxW, got shape {tuple(m.shape)}")
+    m = (m > 0).float()
+    if tuple(m.shape) != (h, w):
+        m = torch.nn.functional.interpolate(
+            m[None, None], size=(h, w), mode="nearest"
+        )[0, 0]
+    return m
 
 
 @dataclass
@@ -404,6 +444,7 @@ class CustomCocoDetectionAPI(VisionDataset):
                     input_bbox=bbox,
                     input_bbox_label=bbox_label,
                     input_points=points,
+                    input_mask=materialize_mask_prompt(query.get("input_mask"), h, w),
                     object_ids_output=[
                         id2index_obj[obj_id] for obj_id in query["object_ids_output"]
                     ],

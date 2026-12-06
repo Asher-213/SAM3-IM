@@ -533,8 +533,13 @@ class TransformerDecoder(nn.Module):
 
             if resolution is not None and stride is not None:
                 feat_size = resolution // stride
+                # 原代码把 device 硬编码成 "cuda"，于是这个缓存永远在 GPU 上。
+                # 全程 CUDA 训练时没影响，但只要模型在 CPU 上（本地前向自检、
+                # 或者用 cpu 队列调试），_get_rpb_matrix 就会拿 cuda 的 coords_h
+                # 去减 cpu 的 boxes_xyxy，报 "found at least two devices"。
+                # 改成跟随参数所在设备，GPU 上取值不变。
                 coords_h, coords_w = self._get_coords(
-                    feat_size, feat_size, device="cuda"
+                    feat_size, feat_size, device=next(self.parameters()).device
                 )
                 self.compilable_cord_cache = (coords_h, coords_w)
                 self.compilable_stored_size = (feat_size, feat_size)
@@ -588,7 +593,13 @@ class TransformerDecoder(nn.Module):
         H, W = feat_size
         boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1)
         bs, num_queries, _ = boxes_xyxy.shape
-        if self.compilable_cord_cache is None:
+        if self.compilable_cord_cache is None or (
+            self.compilable_cord_cache[0].device != reference_boxes.device
+        ):
+            # 缓存是在 __init__ 里预热的，那时参数还在 CPU 上（模型随后才 .cuda()）。
+            # 它是普通属性，不是 buffer，.to(device) 不会搬它，于是 GPU 上前向会拿
+            # cpu 的 coords_h 去减 cuda 的 boxes_xyxy。这里按 reference_boxes 的
+            # 实际设备判断，设备不符就重建（只在设备切换时发生一次）。
             self.compilable_cord_cache = self._get_coords(H, W, reference_boxes.device)
             self.compilable_stored_size = (H, W)
 

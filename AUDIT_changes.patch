@@ -1,0 +1,666 @@
+diff --git a/sam3/sam3/eval/postprocessors.py b/sam3/sam3/eval/postprocessors.py
+index 973da11..5b0fad6 100644
+--- a/sam3/sam3/eval/postprocessors.py
++++ b/sam3/sam3/eval/postprocessors.py
+@@ -253,8 +253,11 @@ class PostProcessImage(nn.Module):
+     def process_results(
+         self, find_stages, find_metadatas: List[BatchedInferenceMetadata], **kwargs
+     ):
+-        if find_stages.loss_stages is not None:
++        if getattr(find_stages, "loss_stages", None) is not None:
+             find_metadatas = [find_metadatas[i] for i in find_stages.loss_stages]
++
++        if isinstance(find_stages, dict):
++            find_stages = [find_stages]
+         assert len(find_stages) == len(find_metadatas)
+         results = {}
+         for outputs, meta in zip(find_stages, find_metadatas):
+diff --git a/sam3/sam3/model/data_misc.py b/sam3/sam3/model/data_misc.py
+index 4bbcf55..cf99628 100644
+--- a/sam3/sam3/model/data_misc.py
++++ b/sam3/sam3/model/data_misc.py
+@@ -80,6 +80,14 @@ class FindStage:
+     # This is beneficial for tracking in videos without the need for pointers.
+     object_ids: Optional[List[List]] = None  # List of objects per query
+ 
++    # Optional dense mask prompt (SAM3 "mask as geometry prompt" channel).
++    # After collation: input_masks is B x 1 x H_mask x W_mask,
++    # input_masks_mask is B x 1 (1 = masked out / not a real mask prompt).
++    input_masks: MyTensor = None
++    input_masks__type = torch.float
++    input_masks_mask: MyTensor = None
++    input_masks_mask__type = torch.bool
++
+ 
+ @dataclass
+ class BatchedFindTarget:
+diff --git a/sam3/sam3/model/decoder.py b/sam3/sam3/model/decoder.py
+index 5f68895..7d812ef 100644
+--- a/sam3/sam3/model/decoder.py
++++ b/sam3/sam3/model/decoder.py
+@@ -533,8 +533,13 @@ class TransformerDecoder(nn.Module):
+ 
+             if resolution is not None and stride is not None:
+                 feat_size = resolution // stride
++                # 原代码把 device 硬编码成 "cuda"，于是这个缓存永远在 GPU 上。
++                # 全程 CUDA 训练时没影响，但只要模型在 CPU 上（本地前向自检、
++                # 或者用 cpu 队列调试），_get_rpb_matrix 就会拿 cuda 的 coords_h
++                # 去减 cpu 的 boxes_xyxy，报 "found at least two devices"。
++                # 改成跟随参数所在设备，GPU 上取值不变。
+                 coords_h, coords_w = self._get_coords(
+-                    feat_size, feat_size, device="cuda"
++                    feat_size, feat_size, device=next(self.parameters()).device
+                 )
+                 self.compilable_cord_cache = (coords_h, coords_w)
+                 self.compilable_stored_size = (feat_size, feat_size)
+@@ -588,7 +593,13 @@ class TransformerDecoder(nn.Module):
+         H, W = feat_size
+         boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1)
+         bs, num_queries, _ = boxes_xyxy.shape
+-        if self.compilable_cord_cache is None:
++        if self.compilable_cord_cache is None or (
++            self.compilable_cord_cache[0].device != reference_boxes.device
++        ):
++            # 缓存是在 __init__ 里预热的，那时参数还在 CPU 上（模型随后才 .cuda()）。
++            # 它是普通属性，不是 buffer，.to(device) 不会搬它，于是 GPU 上前向会拿
++            # cpu 的 coords_h 去减 cuda 的 boxes_xyxy。这里按 reference_boxes 的
++            # 实际设备判断，设备不符就重建（只在设备切换时发生一次）。
+             self.compilable_cord_cache = self._get_coords(H, W, reference_boxes.device)
+             self.compilable_stored_size = (H, W)
+ 
+diff --git a/sam3/sam3/model/geometry_encoders.py b/sam3/sam3/model/geometry_encoders.py
+index bff2917..899c41c 100644
+--- a/sam3/sam3/model/geometry_encoders.py
++++ b/sam3/sam3/model/geometry_encoders.py
+@@ -409,6 +409,13 @@ class Prompt:
+             point_labels=(
+                 None if self.point_labels is None else self.point_labels.clone()
+             ),
++            # NOTE: the original implementation dropped the mask prompt here, which
++            # silently turns a mask-conditioned call into an unconditioned one.
++            mask_embeddings=(
++                None if self.mask_embeddings is None else self.mask_embeddings.clone()
++            ),
++            mask_mask=None if self.mask_mask is None else self.mask_mask.clone(),
++            mask_labels=None if self.mask_labels is None else self.mask_labels.clone(),
+         )
+ 
+ 
+@@ -809,6 +816,11 @@ class SequenceGeometryEncoder(nn.Module):
+                 final_embeds, final_mask, boxes_embeds, boxes_mask
+             )
+ 
++        # mask token 与 box/point token 并入同一条序列，一起经过 final_proj 与融合层。
++        # 原版对"纯 mask 提示"在这里 early return，结果 mask token 完全跳过
++        # final_proj + norm，量纲与 box token 不一致（concat 后进 cross-attention
++        # 会被数值大的一方主导），并且融合层的 3 个 transformer 层拿不到梯度。
++        # 改成并入序列后统一投影：masks 为 None 时行为与原版完全一致。
+         if masks is not None and self.mask_encoder is not None:
+             masks_embed, masks_mask = self._encode_masks(
+                 masks=masks,
+@@ -816,8 +828,9 @@ class SequenceGeometryEncoder(nn.Module):
+                 mask_labels=masks_labels,
+                 img_feats=img_feats,
+             )
+-            if points.size(0) == boxes.size(0) == 0:
+-                return masks_embed, masks_mask
++            final_embeds, final_mask = concat_padded_sequences(
++                final_embeds, final_mask, masks_embed, masks_mask
++            )
+         bs = final_embeds.shape[1]
+         assert final_mask.shape[0] == bs
+         if self.cls_embed is not None:
+@@ -842,9 +855,6 @@ class SequenceGeometryEncoder(nn.Module):
+                     act_ckpt_enable=self.training and self.use_act_ckpt,
+                 )
+             final_embeds = self.encode_norm(final_embeds)
+-        # Finally, concat mask embeddings if any
+-        if masks is not None and self.mask_encoder is not None:
+-            final_embeds, final_mask = concat_padded_sequences(
+-                final_embeds, final_mask, masks_embed, masks_mask
+-            )
++        # mask token 已在前面并入 final_embeds，随 box/point 一起走完了
++        # final_proj、cls 与融合层，这里不再单独 concat。
+         return final_embeds, final_mask
+diff --git a/sam3/sam3/model/sam3_image.py b/sam3/sam3/model/sam3_image.py
+index 0b74fae..68faaa3 100644
+--- a/sam3/sam3/model/sam3_image.py
++++ b/sam3/sam3/model/sam3_image.py
+@@ -781,10 +781,24 @@ class Sam3Image(torch.nn.Module):
+                 print("Warning: Point prompts are ignored in PCS.") 
+ 
+             num_interactive_steps = 0 if self.training else self.num_interactive_steps_val
++
++            # Optional dense mask prompt. collate produces B x 1 x H x W ; the
++            # geometry encoder expects N_masks x B x 1 x H x W (N_masks == 1 here).
++            mask_prompt = getattr(find_input, "input_masks", None)
++            mask_prompt_mask = getattr(find_input, "input_masks_mask", None)
++            if mask_prompt is not None and mask_prompt.numel() > 0:
++                if mask_prompt.ndim == 4:
++                    mask_prompt = mask_prompt.unsqueeze(0)
++            else:
++                mask_prompt = None
++                mask_prompt_mask = None
++
+             geometric_prompt = Prompt(
+                 box_embeddings=find_input.input_boxes,
+                 box_mask=find_input.input_boxes_mask,
+                 box_labels=find_input.input_boxes_label,
++                mask_embeddings=mask_prompt,
++                mask_mask=mask_prompt_mask,
+             )
+ 
+             # Init vars that are shared across the loop.
+diff --git a/sam3/sam3/model_builder.py b/sam3/sam3/model_builder.py
+index 4d65d36..133af39 100644
+--- a/sam3/sam3/model_builder.py
++++ b/sam3/sam3/model_builder.py
+@@ -37,7 +37,7 @@ from sam3.model.encoder import (
+     TransformerEncoderLayer,
+     TransformerEncoderLayer_Ada,
+ )
+-from sam3.model.geometry_encoders import SequenceGeometryEncoder
++from sam3.model.geometry_encoders import SequenceGeometryEncoder, MaskEncoder
+ from sam3.model.maskformer_segmentation import PixelDecoder, UniversalSegmentationHead
+ from sam3.model.memory import CXBlock, SimpleFuser, SimpleMaskDownSampler, SimpleMaskEncoder
+ from sam3.model.model_misc import (
+@@ -239,7 +239,34 @@ def _create_segmentation_head(compile_mode=None):
+     )
+ 
+ 
+-def _create_geometry_encoder():
++def _create_geometry_encoder(enable_mask_prompt: bool = False,
++                             mask_total_stride: int = 8):
++    """Build the geometry prompt encoder.
++
++    SAM3 upstream wires a mask branch (``MaskEncoder``) into this encoder so that a
++    dense mask can be used as a *geometry prompt* — the same way a box or a point is.
++    The released SAM3-I build omits it entirely: ``_create_geometry_encoder()`` was
++    called without ``mask_encoder``, so ``geometry_encoder.mask_encoder`` is ``None``
++    and every mask prompt is dropped by the
++    ``if masks is not None and self.mask_encoder is not None`` guard in
++    ``SequenceGeometryEncoder.forward``.
++
++    Passing ``enable_mask_prompt=True`` restores the exact upstream wiring:
++    mask -> SimpleMaskDownSampler (stride 16) -> + sine position encoding ->
++    a sequence of H*W prompt tokens. Since the SAM3-I checkpoint contains **zero**
++    mask-branch tensors, those weights are freshly initialised (see
++    ``probe_mask_prompt.py --mask_init``).
++
++    ``mask_total_stride`` controls the token grid resolution. The input mask is
++    288x288 (see ``interpol_size``), so the grid is ``288 // mask_total_stride``:
++
++        stride 16 -> 18x18 =  324 tokens, 1 token covers 16 mask px = 56 src px
++        stride  8 -> 36x36 = 1296 tokens, 1 token covers  8 mask px = 28 src px
++
++    Stage1 data has defects as narrow as 15 src px (E9) and 40 px (E8), so
++    stride 16 makes them sub-token. Default is 8; set 16 for a cheap ablation.
++    Cost: cross-attention K/V length grows ~3.6x on decoder side.
++    """
+     geo_pos_enc = _create_position_encoding()
+     geo_layer = TransformerEncoderLayer(
+         activation="relu", d_model=D_MODEL, dim_feedforward=D_FEEDFORWARD, dropout=DROPOUT,
+@@ -247,14 +274,42 @@ def _create_geometry_encoder():
+         self_attention=_mha(), pos_enc_at_cross_attn_queries=False,
+         pos_enc_at_cross_attn_keys=True, cross_attention=_mha(),
+     )
+-    return SequenceGeometryEncoder(
++
++    mask_encoder = None
++    if enable_mask_prompt:
++        mask_downsampler = SimpleMaskDownSampler(
++            embed_dim=D_MODEL,
++            kernel_size=3,
++            stride=2,
++            padding=1,
++            total_stride=mask_total_stride,
++            interpol_size=[288, 288],
++        )
++        mask_encoder = MaskEncoder(
++            mask_downsampler=mask_downsampler,
++            position_encoding=geo_pos_enc,
++        )
++
++    seq_encoder = SequenceGeometryEncoder(
+         pos_enc=geo_pos_enc, encode_boxes_as_points=False,
+         points_direct_project=True, points_pool=True, points_pos_enc=True,
+         boxes_direct_project=True, boxes_pool=True, boxes_pos_enc=True,
+         d_model=D_MODEL, num_layers=3, layer=geo_layer, use_act_ckpt=True,
+         add_cls=True, add_post_encode_proj=True,
++        mask_encoder=mask_encoder, add_mask_label=enable_mask_prompt,
+     )
+ 
++    # add_mask_label 会在 forward 里做 masks = masks + mask_label_embed(label)
++    # （geometry_encoders.py:733）。我们所有样本都不带 mask_labels，于是 label 恒为 1，
++    # 这个 embedding 就等价于往 0/1 的 mask 特征图上加一个**固定的随机向量**——
++    # 而它既不在 checkpoint 里、名字也不含 mask_encoder，永远训练不到，只能一直当噪声。
++    # 零初始化让它退化为"无偏移"，与不做加法等价，且不改变任何参数个数。
++    if enable_mask_prompt and getattr(seq_encoder, "mask_label_embed", None) is not None:
++        with torch.no_grad():
++            seq_encoder.mask_label_embed.weight.zero_()
++
++    return seq_encoder
++
+ 
+ def _create_text_encoder(bpe_path: str, inst_stage="0", adapter_config=None):
+     tokenizer = SimpleTokenizer(bpe_path=bpe_path)
+@@ -563,6 +618,17 @@ def load_checkpoint(model, cfg: ModelConfig):
+         del ckpt_state, remapped, filtered
+         gc.collect()
+ 
++    # ---- Drop the dead text-encoder copy ----
++    # 前向只走 backbone.language_backbone（vl_combiner.forward_text），
++    # 而 _replace_text_encoder 把新建的编码器挂在 backbone.text 上，全程无人调用。
++    # 这份副本 665.8M 参数（其中 312.1M 的 adapter 还带着 requires_grad=True 却
++    # 永远拿不到梯度）：每卡白占 2.66GB 权重、每次存档多写 2.66GB、DDP 启动多同步
++    # 一遍。核对 checkpoint 内部证据：这份副本的 adapter 全为初始化值，确认为死件。
++    # 删除只摘除未被引用的子模块，活模块与已加载权重不动，数值完全等价。
++    if getattr(model.backbone, "text", None) is not None:
++        del model.backbone.text
++        print("  Dropped dead backbone.text copy (665.8M params, unused by forward)")
++
+     # ---- Freeze non-adapter parameters ----
+     if strict_freeze:
+         frozen, trainable = _freeze_non_adapter_params(model)
+@@ -596,7 +662,16 @@ def _replace_text_encoder(model, bpe_path: str, target_stage: str, adapter_confi
+ # ============================================================================
+ 
+ # Trainable parameter keyword whitelist
+-TRAINABLE_KEYWORDS = ('adapter', 'simple_query_proj', 'complex_query_proj', 'concept_proj')
++TRAINABLE_KEYWORDS = (
++    'adapter',
++    'simple_query_proj',
++    'complex_query_proj',
++    'concept_proj',
++    # Stage1（修正指令训练）需要解冻 mask 几何提示通道。
++    # 否则 SimpleMaskDownSampler 会带着 SAM3 tracker 的原始权重一路冻结，
++    # 训练结束时它仍是初始化时的样子，等于没训。
++    'mask_encoder',
++)
+ 
+ 
+ def _freeze_non_adapter_params(model) -> tuple:
+@@ -638,6 +713,61 @@ def _default_bpe_path() -> str:
+ # Main build entry: Image Model
+ # ============================================================================
+ 
++def _load_mask_encoder_init(model, patch_path: str):
++    """把 SAM3 tracker 的 mask downsampler 权重装进 geometry encoder。
++
++    为什么需要这一步：SAM3-I 的 checkpoint 里 mask 分支的 19 个张量全部缺失
++    （tracker 被整体删除）。``enable_mask_prompt=True`` 只是把结构搭起来，
++    权重仍是 PyTorch 默认初始化 —— 实测（Intro 3.3.3）这种随机编码器会让
++    输出整体劣化约 50%。而 SAM3 的 ``tracker.maskmem_backbone.mask_downsampler``
++    是唯一一份被真实训练过的 mask 编码器（stride 16 下 18 张量 / 224.1k 参数），
++    拿它做初始化比随机起点稳得多。
++
++    复用率取决于 ``mask_total_stride``：16 时 18/18 全部复用；8 时前 3 层下采样
++    的 13 个张量可复用（10.3k），最后一层 1x1 投影因形状不同保持随机（16.4k）。
++
++    注意：这只解决"起点好不好"。实测已证明即使给了这份权重，detector 侧
++    对 mask token 依然零响应，所以训练时必须让几何编码器与 decoder 一起解冻，
++    不能冻结主干只训这一小块。
++    """
++    geo = getattr(model, "geometry_encoder", None)
++    if geo is None or getattr(geo, "mask_encoder", None) is None:
++        raise RuntimeError(
++            "mask_encoder_init 需要 enable_mask_prompt=True（mask 分支未构造）")
++
++    blob = torch.load(patch_path, map_location="cpu", weights_only=True)
++    patch = blob.get("mask_encoder", blob)
++    pre = "geometry_encoder.mask_encoder.mask_downsampler."
++    patch = {(k[len(pre):] if k.startswith(pre) else k): v for k, v in patch.items()}
++
++    target = geo.mask_encoder.mask_downsampler.state_dict()
++    # patch 来自 SAM3 tracker（stride 16：4 次 3x3/stride2 下采样 + 1x1 投影到 256）。
++    # 本模型 stride 可配，两种情况的复用程度不同：
++    #   stride 16 -> 结构完全一致，18 个张量全部装入，patch 无多余
++    #   stride  8 -> 只有 3 次下采样，前 3 层（1->4->16->64）与 patch 的
++    #                encoder.0/1/3/4/6/7 完全同形，共 12 个张量可复用；
++    #                最后一层是 1x1 投影（k=1），而 patch 的 encoder.9 是
++    #                k=3/stride=2 的卷积，形状不同，只能随机初始化。
++    usable = {k: v for k, v in patch.items()
++              if k in target and tuple(v.shape) == tuple(target[k].shape)}
++    if not usable:
++        raise RuntimeError(
++            f"mask encoder patch 与原模型无任何同形张量: patch={len(patch)} target={len(target)}")
++
++    geo.mask_encoder.mask_downsampler.load_state_dict(usable, strict=False)
++    missing = [k for k in target if k not in usable]
++    extra = [k for k in patch if k not in usable]
++    n = sum(v.numel() for v in usable.values())
++    n_total = sum(v.numel() for v in target.values())
++    print(f"  Mask encoder initialised from {patch_path}: "
++          f"{len(usable)}/{len(target)} tensors, "
++          f"{n/1e3:.1f}k/{n_total/1e3:.1f}k params reused")
++    if missing:
++        print(f"    [warn] {len(missing)} tensors keep random init: {missing}")
++    if extra:
++        print(f"    [info] {len(extra)} patch tensors unused (deeper layers): {len(extra)} skipped")
++
++
+ def build_sam3_image_model(
+     bpe_path=None,
+     device="cuda" if torch.cuda.is_available() else "cpu",
+@@ -654,6 +784,9 @@ def build_sam3_image_model(
+     share_mlp_params=False,
+     use_margin_loss=False,
+     use_infonce_loss=False,
++    enable_mask_prompt=False,
++    mask_encoder_init=None,
++    mask_total_stride=8,
+ ):
+     """
+     Build SAM3 image model.
+@@ -674,6 +807,17 @@ def build_sam3_image_model(
+         share_mlp_params: Whether to share MLP parameters
+         use_margin_loss: Whether to use margin loss
+         use_infonce_loss: Whether to use InfoNCE loss
++        enable_mask_prompt: Restore the SAM3 mask-as-geometry-prompt branch
++            (dropped in the released SAM3-I build); weights are newly initialised
++            because the checkpoint has no mask-branch tensors.
++        mask_encoder_init: Optional path to a pre-trained mask-encoder patch
++            (produced by ``scripts/extract_sam3_mask_encoder.py`` from the SAM3
++            tracker). When given, the ``mask_downsampler`` tensors are loaded
++            from it instead of being left at PyTorch's default init. Requires
++            ``enable_mask_prompt=True``.
++        mask_total_stride: Downsampling factor applied to the 288x288 mask
++            prompt. 16 -> 18x18 (324 tokens), 8 -> 36x36 (1296 tokens, default).
++            See ``_create_geometry_encoder`` for the resolution trade-off.
+     
+     Returns:
+         Sam3Image model instance
+@@ -716,7 +860,10 @@ def build_sam3_image_model(
+     transformer = _create_sam3_transformer(adapter_config=cfg.adapter_dict)
+     dot_prod_scoring = _create_dot_product_scoring()
+     segmentation_head = _create_segmentation_head(cfg.compile_mode) if cfg.enable_segmentation else None
+-    input_geometry_encoder = _create_geometry_encoder()
++    input_geometry_encoder = _create_geometry_encoder(
++        enable_mask_prompt=enable_mask_prompt,
++        mask_total_stride=mask_total_stride,
++    )
+ 
+     if cfg.enable_inst_interactivity:
+         tracker_base = build_tracker(apply_temporal_disambiguation=False)
+@@ -744,6 +891,10 @@ def build_sam3_image_model(
+     # ---- 3. Load weights ----
+     load_checkpoint(model, cfg)
+ 
++    # ---- 3b. Optional: seed the mask-prompt encoder from SAM3's tracker ----
++    if mask_encoder_init is not None:
++        _load_mask_encoder_init(model, mask_encoder_init)
++
+     # ---- 4. Device and mode ----
+     if device == "cuda":
+         model = model.cuda()
+diff --git a/sam3/sam3/train/data/coco_json_loaders.py b/sam3/sam3/train/data/coco_json_loaders.py
+index 7467918..45db72b 100644
+--- a/sam3/sam3/train/data/coco_json_loaders.py
++++ b/sam3/sam3/train/data/coco_json_loaders.py
+@@ -269,6 +269,24 @@ class COCO_FROM_JSON:
+             )
+             query["inst_query_text"] = image_info["text_inst_input"]
+             query["object_ids_output"] = cur_ann_ids
++            # --- Stage1-edit: 透传 image 级的几何提示 ---
++            # build_edit_dataset.py 会把“残缺 mask 的外接框”写成 image_info["input_box"]
++            # （COCO 风格的归一化 [x, y, w, h]）。dataset 侧会做 xywh->xyxy 并乘回像素尺寸。
++            # 原版 SAM3-I 的这条通路始终为 None，所以几何分支实际上从未被训练过。
++            if image_info.get("input_box") is not None and len(image_info["input_box"]) > 0:
++                query["input_box"] = image_info["input_box"]
++                query["input_box_label"] = image_info.get(
++                    "input_box_label", [1] * (len(image_info["input_box"]) // 4)
++                )
++            # --- Stage1-edit: 透传 image 级 dense mask 几何提示 ---
++            # build_edit_dataset.py --save_prompt_mask 会把残缺 mask 的 RLE 写进
++            # edit_meta.prompt_mask_rle；这里原样交给 dataset 解码成 HxW 二值 tensor，
++            # 最终进入 geometry_encoder 的 mask 分支（而不是 box 分支）。
++            _mask_prompt = image_info.get("input_mask")
++            if _mask_prompt is None:
++                _mask_prompt = (image_info.get("edit_meta") or {}).get("prompt_mask_rle")
++            if _mask_prompt is not None:
++                query["input_mask"] = _mask_prompt
+             queries.append(query)
+         # print('@'*100)
+         # print(queries, annotations)
+diff --git a/sam3/sam3/train/data/collator.py b/sam3/sam3/train/data/collator.py
+index 0bb9a00..75d3a2c 100644
+--- a/sam3/sam3/train/data/collator.py
++++ b/sam3/sam3/train/data/collator.py
+@@ -140,6 +140,7 @@ def collate_fn_api(
+     input_points_embedding_dim=257,
+     repeats: int = 0,
+     load_image_in_fp16: bool = False,
++    input_mask_size: int = 288,
+ ):
+     # img_batch = torch.stack(sum([[img.data for img in v.images] for v in batch], []))
+     img_batch = []
+@@ -160,6 +161,8 @@ def collate_fn_api(
+             input_points=[],
+             input_points_mask=[],
+             object_ids=[],
++            input_masks=[],
++            input_masks_mask=[],
+         )
+         for _ in range(num_stages)
+     ]
+@@ -259,6 +262,31 @@ def collate_fn_api(
+                 )
+                 stages[stage_id].input_points_mask.append(torch.empty(0))
+ 
++            # Optional dense mask prompt (SAM3 mask-as-geometry-prompt channel).
++            # Normalised here to 1 x input_mask_size x input_mask_size so that
++            # batching is a plain stack; the geometry encoder resamples further.
++            q_input_mask = getattr(q, "input_mask", None)
++            if q_input_mask is not None:
++                if not torch.is_tensor(q_input_mask):
++                    q_input_mask = torch.as_tensor(q_input_mask)
++                m = q_input_mask.float()
++                while m.ndim > 2:
++                    m = m.squeeze(0)
++                assert m.ndim == 2, f"input_mask should be HxW, got {tuple(q_input_mask.shape)}"
++                m = m[None, None]
++                if tuple(m.shape[-2:]) != (input_mask_size, input_mask_size):
++                    m = torch.nn.functional.interpolate(
++                        m, size=(input_mask_size, input_mask_size),
++                        mode="bilinear", align_corners=False,
++                    )
++                stages[stage_id].input_masks.append(m[0])  # 1 x H x W
++                stages[stage_id].input_masks_mask.append(torch.zeros(1, dtype=torch.bool))
++            else:
++                stages[stage_id].input_masks.append(
++                    torch.zeros(1, input_mask_size, input_mask_size)
++                )
++                stages[stage_id].input_masks_mask.append(torch.ones(1, dtype=torch.bool))
++
+             current_out_boxes = []
+             current_out_object_ids = []
+             # Set the object ids referred to by this query
+diff --git a/sam3/sam3/train/data/sam3_image_dataset.py b/sam3/sam3/train/data/sam3_image_dataset.py
+index c784624..e63824c 100644
+--- a/sam3/sam3/train/data/sam3_image_dataset.py
++++ b/sam3/sam3/train/data/sam3_image_dataset.py
+@@ -12,6 +12,7 @@ from dataclasses import dataclass
+ from enum import Enum
+ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+ 
++import numpy as np
+ import torch
+ import torch.utils.data
+ import torchvision
+@@ -80,6 +81,12 @@ class FindQuery:
+     # Only for the PVS task
+     input_points: Optional[torch.Tensor] = None
+ 
++    # Optional dense mask prompt, used as a *geometry* prompt (not as a target).
++    # Binary tensor of shape H x W (or 1 x H x W) at the original image resolution.
++    # It is consumed by the geometry encoder's mask branch, exactly like a box or
++    # a point would be, and can be combined with any text prompt.
++    input_mask: Optional[torch.Tensor] = None
++
+     semantic_target: Optional[torch.Tensor] = None
+ 
+     # pixel exhaustivity: true iff the union of all segments (including crowds)
+@@ -94,6 +101,39 @@ class FindQueryLoaded(FindQuery):
+     inference_metadata: Optional[InferenceMetadata] = None
+ 
+ 
++def materialize_mask_prompt(raw, h: int, w: int) -> Optional[torch.Tensor]:
++    """把 loader 给的 mask 几何提示解码成 HxW float tensor。
++
++    支持三种形式：已解码的 tensor / ndarray、COCO RLE（dict 带 size+counts）、
++    以及可广播的二维数组。尺寸与原图不一致时用最近邻对齐。
++    """
++    if raw is None:
++        return None
++    if torch.is_tensor(raw):
++        m = raw.float()
++    elif isinstance(raw, dict) and "counts" in raw:
++        from pycocotools import mask as _mask_utils
++
++        counts = raw["counts"]
++        if isinstance(counts, str):
++            counts = counts.encode("utf-8")
++        size = raw.get("size", [h, w])
++        decoded = _mask_utils.decode({"size": size, "counts": counts})
++        m = torch.from_numpy(np.asarray(decoded)).float()
++    else:
++        m = torch.as_tensor(np.asarray(raw)).float()
++    while m.ndim > 2:
++        m = m.squeeze(0)
++    if m.ndim != 2:
++        raise ValueError(f"input_mask should be HxW, got shape {tuple(m.shape)}")
++    m = (m > 0).float()
++    if tuple(m.shape) != (h, w):
++        m = torch.nn.functional.interpolate(
++            m[None, None], size=(h, w), mode="nearest"
++        )[0, 0]
++    return m
++
++
+ @dataclass
+ class Object:
+     # Initially in denormalized XYXY format, gets converted to normalized CxCyWH by the Normalize transform
+@@ -404,6 +444,7 @@ class CustomCocoDetectionAPI(VisionDataset):
+                     input_bbox=bbox,
+                     input_bbox_label=bbox_label,
+                     input_points=points,
++                    input_mask=materialize_mask_prompt(query.get("input_mask"), h, w),
+                     object_ids_output=[
+                         id2index_obj[obj_id] for obj_id in query["object_ids_output"]
+                     ],
+diff --git a/sam3/sam3/train/transforms/basic_for_api.py b/sam3/sam3/train/transforms/basic_for_api.py
+index 8586932..70fe367 100644
+--- a/sam3/sam3/train/transforms/basic_for_api.py
++++ b/sam3/sam3/train/transforms/basic_for_api.py
+@@ -235,6 +235,11 @@ def resize(datapoint, index, size, max_size=None, square=False, v2=False):
+                 dtype=torch.float32,
+             )
+             query.input_points = scaled_points
++        # dense mask 几何提示必须与图像走完全相同的几何变换，否则位置会偏
++        if query.image_id == index and getattr(query, "input_mask", None) is not None:
++            query.input_mask = F.resize(
++                query.input_mask[None, None].float(), size
++            ).squeeze()
+ 
+     h, w = size
+     datapoint.images[index].size = (h, w)
+@@ -297,6 +302,13 @@ def pad(datapoint, index, padding, v2=False):
+                     obj.segment = F.pad(obj.segment, tuple(padding))
+ 
+     for query in datapoint.find_queries:
++        if getattr(query, "input_mask", None) is not None and query.image_id == index:
++            m = query.input_mask[None, None].float()
++            if len(padding) == 2:
++                m = F.pad(m, (0, 0, padding[0], padding[1]))
++            else:
++                m = F.pad(m, tuple(padding))
++            query.input_mask = m.squeeze()
+         if query.semantic_target is not None:
+             if v2:
+                 if len(padding) == 2:
+diff --git a/scripts/inference.py b/scripts/inference.py
+index bebf941..58bc36c 100644
+--- a/scripts/inference.py
++++ b/scripts/inference.py
+@@ -70,6 +70,7 @@ CATEGORY_TO_STAGE = {
+     "concept": "0_0",
+     "simple": "1_1",
+     "complex": "1_2",
++    "stage3": "3",
+ }
+ 
+ # Default inference parameters
+@@ -143,12 +144,16 @@ class SAM3Dataset(Dataset):
+             img = self.images[ann["image_id"]]
+             text_input = img["text_inst_input"]
+ 
+-            if "concept" in self.categories:
+-                for concept in text_input.get("concept", []):
+-                    self.query_items.append(QueryItem(
+-                        ann["id"], ann["image_id"], img["file_name"],
+-                        concept, "concept", img["width"], img["height"],
+-                    ))
++            if "stage3" in self.categories:
++                ti = {
++                    "concept": text_input.get("concept", []),
++                    "simple_query": text_input.get("simple_query", []),
++                    "complex_query": text_input.get("complex_query", []),
++                }
++                self.query_items.append(QueryItem(
++                    ann["id"], ann["image_id"], img["file_name"],
++                    ti, "stage3", img["width"], img["height"],
++                ))
+ 
+             if "simple" in self.categories:
+                 sq = text_input.get("simple_query", [])
+@@ -220,7 +225,14 @@ def process_batch(output, batch, query_items, postprocessor):
+       Compatible with both metrics_005.py (1to1) and metrics_decouple.py (1toAll/1toN).
+     """
+     results = []
+-    processed = postprocessor.process_results(output, batch.find_metadatas)
++    if isinstance(output, list):
++        processed = {}
++        for stage_output in output:
++            processed.update(
++                postprocessor.process_results(stage_output, batch.find_metadatas)
++            )
++    else:
++        processed = postprocessor.process_results(output, batch.find_metadatas)
+ 
+     for idx, qi in enumerate(query_items):
+         metadata = batch.find_metadatas[0]
+@@ -392,7 +404,7 @@ def main():
+     parser.add_argument("--num_workers", type=int, default=2, help="Number of DataLoader workers (default: 2)")
+     parser.add_argument("--gpus", default=None, help="GPU list, e.g. '0,1,2,3' (default: all)")
+     parser.add_argument("--detection_threshold", type=float, default=0.5, help="Detection threshold (default: 0.5)")
+-    parser.add_argument("--categories", nargs="+", choices=["concept", "simple", "complex"], default=["simple"],
++    parser.add_argument("--categories", nargs="+", choices=["concept", "simple", "complex", "stage3"], default=["simple"],
+                         help="Inference categories: concept / simple / complex (default: simple)")
+     parser.add_argument("--keep_top1", action="store_true", default=False,
+                         help="Keep only the highest-score prediction per item")
+diff --git a/scripts/train.sh b/scripts/train.sh
+index 406e835..7d18f2a 100644
+--- a/scripts/train.sh
++++ b/scripts/train.sh
+@@ -25,10 +25,20 @@ CONFIG="${CONFIG:-configs/sam3i/sam3i_1-1}"
+ 
+ # Distributed training config
+ NNODES="${NNODES:-1}"                        # Number of nodes
+-NPROC="${NPROC:-8}"                          # GPUs per node
+ NODE_RANK="${NODE_RANK:-0}"                  # Current node rank (0-based)
+ MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"      # Master node address
+ MASTER_PORT="${MASTER_PORT:-29501}"          # Communication port
++
++# GPUs per node：不写死。集群上 gpua100 节点是 4 卡（gres=gpu:a100:4）、
++# gpu:4090 节点是 8 卡，写死 8 在 4 卡节点上会直接启动失败。
++if [ -z "${NPROC}" ]; then
++    NPROC="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true)"
++    NPROC="${NPROC:-0}"
++    if [ "${NPROC}" -le 0 ]; then
++        echo "[warn] 探测不到 GPU，回退 NPROC=1；请显式设置 NPROC=<卡数>" >&2
++        NPROC=1
++    fi
++fi
+ # ============================================================================
+ # Paths
+ # ============================================================================

@@ -140,6 +140,7 @@ def collate_fn_api(
     input_points_embedding_dim=257,
     repeats: int = 0,
     load_image_in_fp16: bool = False,
+    input_mask_size: int = 288,
 ):
     # img_batch = torch.stack(sum([[img.data for img in v.images] for v in batch], []))
     img_batch = []
@@ -160,6 +161,8 @@ def collate_fn_api(
             input_points=[],
             input_points_mask=[],
             object_ids=[],
+            input_masks=[],
+            input_masks_mask=[],
         )
         for _ in range(num_stages)
     ]
@@ -258,6 +261,31 @@ def collate_fn_api(
                     torch.empty(0, input_points_embedding_dim)
                 )
                 stages[stage_id].input_points_mask.append(torch.empty(0))
+
+            # Optional dense mask prompt (SAM3 mask-as-geometry-prompt channel).
+            # Normalised here to 1 x input_mask_size x input_mask_size so that
+            # batching is a plain stack; the geometry encoder resamples further.
+            q_input_mask = getattr(q, "input_mask", None)
+            if q_input_mask is not None:
+                if not torch.is_tensor(q_input_mask):
+                    q_input_mask = torch.as_tensor(q_input_mask)
+                m = q_input_mask.float()
+                while m.ndim > 2:
+                    m = m.squeeze(0)
+                assert m.ndim == 2, f"input_mask should be HxW, got {tuple(q_input_mask.shape)}"
+                m = m[None, None]
+                if tuple(m.shape[-2:]) != (input_mask_size, input_mask_size):
+                    m = torch.nn.functional.interpolate(
+                        m, size=(input_mask_size, input_mask_size),
+                        mode="bilinear", align_corners=False,
+                    )
+                stages[stage_id].input_masks.append(m[0])  # 1 x H x W
+                stages[stage_id].input_masks_mask.append(torch.zeros(1, dtype=torch.bool))
+            else:
+                stages[stage_id].input_masks.append(
+                    torch.zeros(1, input_mask_size, input_mask_size)
+                )
+                stages[stage_id].input_masks_mask.append(torch.ones(1, dtype=torch.bool))
 
             current_out_boxes = []
             current_out_object_ids = []

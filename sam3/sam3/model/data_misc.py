@@ -80,6 +80,14 @@ class FindStage:
     # This is beneficial for tracking in videos without the need for pointers.
     object_ids: Optional[List[List]] = None  # List of objects per query
 
+    # Optional dense mask prompt (SAM3 "mask as geometry prompt" channel).
+    # After collation: input_masks is B x 1 x H_mask x W_mask,
+    # input_masks_mask is B x 1 (1 = masked out / not a real mask prompt).
+    input_masks: MyTensor = None
+    input_masks__type = torch.float
+    input_masks_mask: MyTensor = None
+    input_masks_mask__type = torch.bool
+
 
 @dataclass
 class BatchedFindTarget:

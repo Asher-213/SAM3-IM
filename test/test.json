@@ -1,0 +1,21 @@
+{
+  "images": [
+    {
+      "id": 1,
+      "file_name": "1.jpg",
+      "width": 1280,
+      "height": 720,
+      "text_inst_input": {
+        "concept": ["red boy and blue boy "],
+        "simple_query": ["all red and blue boy "],
+        "complex_query": ["segment all red boy and blue boy in the image"]
+      }
+    }
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 1
+    }
+  ]
+}

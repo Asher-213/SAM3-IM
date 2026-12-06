@@ -1,0 +1,219 @@
+# @package _global_
+# ============================================================================
+# Stage 1 — 按指令修正 mask（jsonl 直读版）
+# ----------------------------------------------------------------------------
+# 与 sam3i_edit.yaml 的区别只有一处：数据不再经由 COCO JSON 中转，而是
+# 由 Stage1CorrectiveDataset 直接从 data_r3_v2/*.jsonl 构造 Datapoint。
+#
+# 任务定义：
+#   f(图像, 几何提示 = 残缺 mask, 文本提示 = 修正指令) -> 完整 mask
+#
+# 数据：Stage1_data_v2/data_r3_v2/{train,val}.jsonl
+#       每行 1 条记录，内含 1~3 个 round；每个 round 展开成一条独立样本。
+#       ROLLBACK 默认剔除（引用不存在的历史，Stage1 无记忆），IDENT 保留。
+#
+# 用法：
+#   cd sam3 && CONFIG=configs/sam3i/corrective_s1 bash ../scripts/train.sh
+#   服务器上换数据路径：
+#     export STAGE1_ROOT=/path/to/Stage1_data_v2
+#     export SAM3I_CKPT=/path/to/checkpoint.pt
+# ============================================================================
+defaults:
+  - base
+  - _self_
+
+paths:
+  # 训练产物（权重/日志/tensorboard）落点。集群上家目录配额有限，
+  # 用 STAGE1_LOG_DIR 指到大盘或项目目录，例如：
+  #   export STAGE1_LOG_DIR=/scratch/$USER/sam3i_s1
+  experiment_log_dir: ${oc.env:STAGE1_LOG_DIR,./outputs/logs/stage1_corrective}
+  # 注意：相对路径的基准是【当前工作目录】，train.sh 会先 cd 到 sam3/。
+  # 因此这里用 ../ 回到项目根。服务器上用 STAGE1_ROOT 覆盖。
+  stage1_root: ${oc.env:STAGE1_ROOT,../Stage1_data_v2}
+  # 2026-11-24 数据升级到 v3。v2 数据（data_r3_v2 / images）原样保留不删，
+  # 回退只需把下面两行改回 data_r3_v2 和 images。
+  # v3 的图片放在独立的 images_v3 下，避免与 v2 的 train2017 混在一起。
+  # 注意：oc.env 的默认值是字面量，不能写嵌套插值，所以这里直接拼 stage1_root。
+  stage1_ann_root: ${paths.stage1_root}/data_r3_v3
+  stage1_img_root: ${paths.stage1_root}/images_v3
+
+sam3i_datasets_train:
+  num_images: null
+
+  train_transforms:
+    - _target_: sam3.train.transforms.basic_for_api.ComposeAPI
+      transforms:
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterCrowds
+        # 注意：这里**不**放 RandomizeInputBbox。本任务的几何提示是 mask
+        # （input_mask），query 里没有 input_box，框抖动既无用又可能对 None 报错。
+        - _target_: sam3.train.transforms.segmentation.DecodeRle
+        - _target_: sam3.train.transforms.basic_for_api.RandomResizeAPI
+          sizes:
+            _target_: sam3.train.transforms.basic.get_random_resize_scales
+            size: ${scratch.resolution}
+            min_size: 480
+            rounded: false
+          max_size:
+            _target_: sam3.train.transforms.basic.get_random_resize_max_size
+            size: ${scratch.resolution}
+          square: true
+          consistent_transform: ${scratch.consistent_transform}
+        - _target_: sam3.train.transforms.basic_for_api.PadToSizeAPI
+          size: ${scratch.resolution}
+          consistent_transform: ${scratch.consistent_transform}
+        - _target_: sam3.train.transforms.basic_for_api.ToTensorAPI
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+        - _target_: sam3.train.transforms.basic_for_api.NormalizeAPI
+          mean: ${scratch.train_norm_mean}
+          std: ${scratch.train_norm_std}
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+
+scratch:
+  max_data_epochs: 16
+  # 节点 8 核。开到 8，避免 RLE 解码 + resize 把 GPU 喂不饱。
+  num_train_workers: 8
+  # 验证集展开后 2312 条、val_batch_size=1，单进程串行要 15~25 分钟。
+  # 开 2 个 worker 可压到 8~12 分钟，才撑得起"每个 epoch 都验"。
+  num_val_workers: 2
+
+trainer:
+  inst_stage: "1_1"
+  # 训练轮数。跑通验证时用环境变量压到 1 轮，不必改文件：
+  #   STAGE1_EPOCHS=1 CONFIG=configs/sam3i/corrective_s1 bash scripts/train.sh
+  # 默认 24 轮：算力不受限（gpu 分区 MaxTime=UNLIMITED），多跑几轮才能画出
+  # 完整的"下降到过拟合"曲线，事后有据可依地选最佳轮数。随时可提前停。
+  # 注意：scratch.max_data_epochs 只是配置里的装饰项，代码从不读取，别拿它当开关。
+  max_epochs: "${oc.decode:${oc.env:STAGE1_EPOCHS,24}}"
+  # base.yaml 里写的是 mode: train_only，_setup_dataloaders 只对
+  # ["train", "val"] 构建 val_dataset，因此 val_dataset 恒为 None，
+  # run_val() 第 915 行 `if not self.val_dataset: return` 直接返回。
+  # 必须在这里显式覆盖，验证集才会被真正构建。
+  mode: train
+  # 每个 epoch 都验（24 个验证点）。配合 num_val_workers=2，单次 8~12 分钟，
+  # 24 次共 3~5 小时，占训练总时长不到 8%。要的是完整曲线，不是省时间。
+  val_epoch_freq: "${oc.decode:${oc.env:STAGE1_VAL_FREQ,1}}"
+  # ----------------------------------------------------------------------
+  # checkpoint 存盘节奏（集群家目录配额友好）
+  # ----------------------------------------------------------------------
+  # save_freq=1（默认）时，每个 epoch 会写两份：
+  #   checkpoint.pt（覆盖）+ checkpoint_{epoch}.pt（新增）
+  # 单个约 7 GB（1154M 参数 ≈4.6G + 313M 可训练参数的 AdamW 状态 ≈2.5G），
+  # 即每 epoch +14 GB，16 轮 ≈224 GB，家目录配额基本扛不住。
+  #   STAGE1_SAVE_FREQ=0  -> 只留最新一份 checkpoint.pt，占用恒定约 7 GB
+  #   STAGE1_SAVE_FREQ=5  -> 每 5 轮额外留一个中间点
+  # 不设该变量时保持上游默认的 1。
+  checkpoint:
+    save_freq: "${oc.decode:${oc.env:STAGE1_SAVE_FREQ,1}}"
+    # 断点续训：被 --time 砍掉后，指着已有的 checkpoint.pt 接着跑
+    #   export STAGE1_RESUME=/path/to/checkpoints/checkpoint.pt
+    # 不设时 oc.decode("null") -> 真正的 None，等同于从头训。
+    resume_from: "${oc.decode:${oc.env:STAGE1_RESUME,null}}"
+  # AMP 精度。A100/4090 支持 bf16，保持默认；V100 不支持 bf16，必须切 fp16：
+  #   STAGE1_AMP=float16 CONFIG=configs/sam3i/corrective_s1 bash scripts/train.sh
+  # 只接受 bfloat16 / float16（train_utils.get_amp_type 里有断言）。
+  optim:
+    amp:
+      amp_dtype: "${oc.env:STAGE1_AMP,bfloat16}"
+  data:
+    train:
+      dataset:
+        datasets:
+          - _target_: sam3.train.data.stage1_corrective_dataset.Stage1CorrectiveDataset
+            limit_ids: ${sam3i_datasets_train.num_images}
+            transforms: ${sam3i_datasets_train.train_transforms}
+            load_segmentation: ${scratch.enable_segmentation}
+            max_ann_per_img: 500000
+            multiplier: 1
+            max_train_queries: 50000
+            max_val_queries: 50000
+            training: true
+            use_caching: false
+            img_folder: ${paths.stage1_img_root}
+            ann_file: ${paths.stage1_ann_root}/train.jsonl
+            # 每条记录最多取前几个 round
+            max_rounds: 3
+            # 剔除引用不存在历史的 ROLLBACK 轮次
+            skip_rollback: true
+            # 反事实样本比例。训练保持 0：数据里已有 1,535 条 IDENT 承担"别乱动"
+            # 的负样本角色，再混入 GT=mask_in 的样本只会教出"抄输入"。
+            # 这个旋钮留给 scripts/verify_forward.py 的指令敏感度探针（它自己设 1.0）。
+            counterfactual_ratio: 0.0
+            # 文本 prompt = 概念名 + 修正指令。挂概念名是为了给 SAM3-I 原本
+            # 熟悉的"名词短语"锚点，避免整句问句直接构成分布外输入。
+            text_template: "{concept}. {instruction}"
+      shuffle: true
+      batch_size: ${scratch.train_batch_size}
+      num_workers: ${scratch.num_train_workers}
+      pin_memory: true
+      drop_last: true
+      collate_fn: ${scratch.collate_fn}
+    val:
+      dataset:
+        datasets:
+          - _target_: sam3.train.data.stage1_corrective_dataset.Stage1CorrectiveDataset
+            limit_ids: ${sam3i_datasets_train.num_images}
+            transforms: ${sam3i_datasets_train.val_transforms}
+            load_segmentation: ${scratch.enable_segmentation}
+            max_ann_per_img: 500000
+            multiplier: 1
+            max_train_queries: 50000
+            max_val_queries: 50000
+            training: false
+            use_caching: false
+            img_folder: ${paths.stage1_img_root}
+            ann_file: ${paths.stage1_ann_root}/val.jsonl
+            max_rounds: 3
+            skip_rollback: true
+            counterfactual_ratio: 0.0
+            text_template: "{concept}. {instruction}"
+      shuffle: false
+      batch_size: ${scratch.val_batch_size}
+      num_workers: ${scratch.num_val_workers}
+      pin_memory: true
+      drop_last: false
+      collate_fn: ${scratch.collate_fn_val}
+
+  model:
+    _target_: sam3.model_builder.build_sam3_image_model
+    bpe_path: ${paths.bpe_path}
+    # 相对路径基准 = cwd（train.sh 会 cd 到 sam3/），故用 ../ 回项目根。
+    # 服务器上用环境变量覆盖：export SAM3I_CKPT=/your/path/checkpoint.pt
+    checkpoint_path: ${oc.env:SAM3I_CKPT,../checkpoints/checkpoint.pt}
+    eval_mode: false
+    inst_stage: ${trainer.inst_stage}
+    enable_segmentation: ${scratch.enable_segmentation}
+    adapter_config: {
+                      "adapter_dim": 64,
+                      "adapter_heads": 4,
+                      "adapter_scale": 1.0,
+                    }
+    copy_adapter: true
+    # 把发布版剪掉的 mask 几何提示通道接回来
+    enable_mask_prompt: true
+    # 用 SAM3 tracker 里训练过的 mask downsampler 做初始化（18 张量 / 224.1k）
+    mask_encoder_init: ${oc.env:SAM3I_MASK_ENCODER,../checkpoints/sam3_mask_encoder.pt}
+    # mask 输入固定 288x288，网格 = 288 / stride
+    #   8 -> 36x36 = 1296 token，1 token 覆盖原图 28px（默认）
+    #  16 -> 18x18 =  324 token，1 token 覆盖原图 56px（数据里 15~40px 的缺陷看不见）
+    mask_total_stride: 8
+
+  # ----------------------------------------------------------------------
+  # 评测
+  # ----------------------------------------------------------------------
+  # 官方 COCO 评测器（PredictionDumper）要求 GT 是 COCO instances JSON。本配置
+  # 故意不落盘 COCO，因此这里把 meters 整体置 null：
+  #   * trainer 的 _check_val_key_match 在 meters_conf 为 None 时跳过校验，
+  #     不会去比对 val_keys 与 meter keys；
+  #   * val 阶段仍会跑前向并记录 loss，只是不 dump 预测、不跑 COCO 指标。
+  # 需要正式指标时用离线脚本（ΔIoU / AddRecall / Preservation / OverAdd /
+  # 指令敏感度）：
+  #     python scripts/eval_edit.py --pred <run_dir> --ann <val.jsonl>
+  # 注意：写成 `vals: {}` 是无效的，Hydra 是合并语义，base 里的
+  # meters.val.sam3i_datasets 不会被删掉，必须显式置 null。
+  meters: null

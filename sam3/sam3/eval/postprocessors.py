@@ -253,8 +253,11 @@ class PostProcessImage(nn.Module):
     def process_results(
         self, find_stages, find_metadatas: List[BatchedInferenceMetadata], **kwargs
     ):
-        if find_stages.loss_stages is not None:
+        if getattr(find_stages, "loss_stages", None) is not None:
             find_metadatas = [find_metadatas[i] for i in find_stages.loss_stages]
+
+        if isinstance(find_stages, dict):
+            find_stages = [find_stages]
         assert len(find_stages) == len(find_metadatas)
         results = {}
         for outputs, meta in zip(find_stages, find_metadatas):

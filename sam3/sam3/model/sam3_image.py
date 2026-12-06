@@ -781,10 +781,24 @@ class Sam3Image(torch.nn.Module):
                 print("Warning: Point prompts are ignored in PCS.") 
 
             num_interactive_steps = 0 if self.training else self.num_interactive_steps_val
+
+            # Optional dense mask prompt. collate produces B x 1 x H x W ; the
+            # geometry encoder expects N_masks x B x 1 x H x W (N_masks == 1 here).
+            mask_prompt = getattr(find_input, "input_masks", None)
+            mask_prompt_mask = getattr(find_input, "input_masks_mask", None)
+            if mask_prompt is not None and mask_prompt.numel() > 0:
+                if mask_prompt.ndim == 4:
+                    mask_prompt = mask_prompt.unsqueeze(0)
+            else:
+                mask_prompt = None
+                mask_prompt_mask = None
+
             geometric_prompt = Prompt(
                 box_embeddings=find_input.input_boxes,
                 box_mask=find_input.input_boxes_mask,
                 box_labels=find_input.input_boxes_label,
+                mask_embeddings=mask_prompt,
+                mask_mask=mask_prompt_mask,
             )
 
             # Init vars that are shared across the loop.

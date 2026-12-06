@@ -37,7 +37,7 @@ from sam3.model.encoder import (
     TransformerEncoderLayer,
     TransformerEncoderLayer_Ada,
 )
-from sam3.model.geometry_encoders import SequenceGeometryEncoder
+from sam3.model.geometry_encoders import SequenceGeometryEncoder, MaskEncoder
 from sam3.model.maskformer_segmentation import PixelDecoder, UniversalSegmentationHead
 from sam3.model.memory import CXBlock, SimpleFuser, SimpleMaskDownSampler, SimpleMaskEncoder
 from sam3.model.model_misc import (
@@ -239,7 +239,34 @@ def _create_segmentation_head(compile_mode=None):
     )
 
 
-def _create_geometry_encoder():
+def _create_geometry_encoder(enable_mask_prompt: bool = False,
+                             mask_total_stride: int = 8):
+    """Build the geometry prompt encoder.
+
+    SAM3 upstream wires a mask branch (``MaskEncoder``) into this encoder so that a
+    dense mask can be used as a *geometry prompt* — the same way a box or a point is.
+    The released SAM3-I build omits it entirely: ``_create_geometry_encoder()`` was
+    called without ``mask_encoder``, so ``geometry_encoder.mask_encoder`` is ``None``
+    and every mask prompt is dropped by the
+    ``if masks is not None and self.mask_encoder is not None`` guard in
+    ``SequenceGeometryEncoder.forward``.
+
+    Passing ``enable_mask_prompt=True`` restores the exact upstream wiring:
+    mask -> SimpleMaskDownSampler (stride 16) -> + sine position encoding ->
+    a sequence of H*W prompt tokens. Since the SAM3-I checkpoint contains **zero**
+    mask-branch tensors, those weights are freshly initialised (see
+    ``probe_mask_prompt.py --mask_init``).
+
+    ``mask_total_stride`` controls the token grid resolution. The input mask is
+    288x288 (see ``interpol_size``), so the grid is ``288 // mask_total_stride``:
+
+        stride 16 -> 18x18 =  324 tokens, 1 token covers 16 mask px = 56 src px
+        stride  8 -> 36x36 = 1296 tokens, 1 token covers  8 mask px = 28 src px
+
+    Stage1 data has defects as narrow as 15 src px (E9) and 40 px (E8), so
+    stride 16 makes them sub-token. Default is 8; set 16 for a cheap ablation.
+    Cost: cross-attention K/V length grows ~3.6x on decoder side.
+    """
     geo_pos_enc = _create_position_encoding()
     geo_layer = TransformerEncoderLayer(
         activation="relu", d_model=D_MODEL, dim_feedforward=D_FEEDFORWARD, dropout=DROPOUT,
@@ -247,13 +274,41 @@ def _create_geometry_encoder():
         self_attention=_mha(), pos_enc_at_cross_attn_queries=False,
         pos_enc_at_cross_attn_keys=True, cross_attention=_mha(),
     )
-    return SequenceGeometryEncoder(
+
+    mask_encoder = None
+    if enable_mask_prompt:
+        mask_downsampler = SimpleMaskDownSampler(
+            embed_dim=D_MODEL,
+            kernel_size=3,
+            stride=2,
+            padding=1,
+            total_stride=mask_total_stride,
+            interpol_size=[288, 288],
+        )
+        mask_encoder = MaskEncoder(
+            mask_downsampler=mask_downsampler,
+            position_encoding=geo_pos_enc,
+        )
+
+    seq_encoder = SequenceGeometryEncoder(
         pos_enc=geo_pos_enc, encode_boxes_as_points=False,
         points_direct_project=True, points_pool=True, points_pos_enc=True,
         boxes_direct_project=True, boxes_pool=True, boxes_pos_enc=True,
         d_model=D_MODEL, num_layers=3, layer=geo_layer, use_act_ckpt=True,
         add_cls=True, add_post_encode_proj=True,
+        mask_encoder=mask_encoder, add_mask_label=enable_mask_prompt,
     )
+
+    # add_mask_label 会在 forward 里做 masks = masks + mask_label_embed(label)
+    # （geometry_encoders.py:733）。我们所有样本都不带 mask_labels，于是 label 恒为 1，
+    # 这个 embedding 就等价于往 0/1 的 mask 特征图上加一个**固定的随机向量**——
+    # 而它既不在 checkpoint 里、名字也不含 mask_encoder，永远训练不到，只能一直当噪声。
+    # 零初始化让它退化为"无偏移"，与不做加法等价，且不改变任何参数个数。
+    if enable_mask_prompt and getattr(seq_encoder, "mask_label_embed", None) is not None:
+        with torch.no_grad():
+            seq_encoder.mask_label_embed.weight.zero_()
+
+    return seq_encoder
 
 
 def _create_text_encoder(bpe_path: str, inst_stage="0", adapter_config=None):
@@ -563,6 +618,17 @@ def load_checkpoint(model, cfg: ModelConfig):
         del ckpt_state, remapped, filtered
         gc.collect()
 
+    # ---- Drop the dead text-encoder copy ----
+    # 前向只走 backbone.language_backbone（vl_combiner.forward_text），
+    # 而 _replace_text_encoder 把新建的编码器挂在 backbone.text 上，全程无人调用。
+    # 这份副本 665.8M 参数（其中 312.1M 的 adapter 还带着 requires_grad=True 却
+    # 永远拿不到梯度）：每卡白占 2.66GB 权重、每次存档多写 2.66GB、DDP 启动多同步
+    # 一遍。核对 checkpoint 内部证据：这份副本的 adapter 全为初始化值，确认为死件。
+    # 删除只摘除未被引用的子模块，活模块与已加载权重不动，数值完全等价。
+    if getattr(model.backbone, "text", None) is not None:
+        del model.backbone.text
+        print("  Dropped dead backbone.text copy (665.8M params, unused by forward)")
+
     # ---- Freeze non-adapter parameters ----
     if strict_freeze:
         frozen, trainable = _freeze_non_adapter_params(model)
@@ -596,7 +662,16 @@ def _replace_text_encoder(model, bpe_path: str, target_stage: str, adapter_confi
 # ============================================================================
 
 # Trainable parameter keyword whitelist
-TRAINABLE_KEYWORDS = ('adapter', 'simple_query_proj', 'complex_query_proj', 'concept_proj')
+TRAINABLE_KEYWORDS = (
+    'adapter',
+    'simple_query_proj',
+    'complex_query_proj',
+    'concept_proj',
+    # Stage1（修正指令训练）需要解冻 mask 几何提示通道。
+    # 否则 SimpleMaskDownSampler 会带着 SAM3 tracker 的原始权重一路冻结，
+    # 训练结束时它仍是初始化时的样子，等于没训。
+    'mask_encoder',
+)
 
 
 def _freeze_non_adapter_params(model) -> tuple:
@@ -638,6 +713,61 @@ def _default_bpe_path() -> str:
 # Main build entry: Image Model
 # ============================================================================
 
+def _load_mask_encoder_init(model, patch_path: str):
+    """把 SAM3 tracker 的 mask downsampler 权重装进 geometry encoder。
+
+    为什么需要这一步：SAM3-I 的 checkpoint 里 mask 分支的 19 个张量全部缺失
+    （tracker 被整体删除）。``enable_mask_prompt=True`` 只是把结构搭起来，
+    权重仍是 PyTorch 默认初始化 —— 实测（Intro 3.3.3）这种随机编码器会让
+    输出整体劣化约 50%。而 SAM3 的 ``tracker.maskmem_backbone.mask_downsampler``
+    是唯一一份被真实训练过的 mask 编码器（stride 16 下 18 张量 / 224.1k 参数），
+    拿它做初始化比随机起点稳得多。
+
+    复用率取决于 ``mask_total_stride``：16 时 18/18 全部复用；8 时前 3 层下采样
+    的 13 个张量可复用（10.3k），最后一层 1x1 投影因形状不同保持随机（16.4k）。
+
+    注意：这只解决"起点好不好"。实测已证明即使给了这份权重，detector 侧
+    对 mask token 依然零响应，所以训练时必须让几何编码器与 decoder 一起解冻，
+    不能冻结主干只训这一小块。
+    """
+    geo = getattr(model, "geometry_encoder", None)
+    if geo is None or getattr(geo, "mask_encoder", None) is None:
+        raise RuntimeError(
+            "mask_encoder_init 需要 enable_mask_prompt=True（mask 分支未构造）")
+
+    blob = torch.load(patch_path, map_location="cpu", weights_only=True)
+    patch = blob.get("mask_encoder", blob)
+    pre = "geometry_encoder.mask_encoder.mask_downsampler."
+    patch = {(k[len(pre):] if k.startswith(pre) else k): v for k, v in patch.items()}
+
+    target = geo.mask_encoder.mask_downsampler.state_dict()
+    # patch 来自 SAM3 tracker（stride 16：4 次 3x3/stride2 下采样 + 1x1 投影到 256）。
+    # 本模型 stride 可配，两种情况的复用程度不同：
+    #   stride 16 -> 结构完全一致，18 个张量全部装入，patch 无多余
+    #   stride  8 -> 只有 3 次下采样，前 3 层（1->4->16->64）与 patch 的
+    #                encoder.0/1/3/4/6/7 完全同形，共 12 个张量可复用；
+    #                最后一层是 1x1 投影（k=1），而 patch 的 encoder.9 是
+    #                k=3/stride=2 的卷积，形状不同，只能随机初始化。
+    usable = {k: v for k, v in patch.items()
+              if k in target and tuple(v.shape) == tuple(target[k].shape)}
+    if not usable:
+        raise RuntimeError(
+            f"mask encoder patch 与原模型无任何同形张量: patch={len(patch)} target={len(target)}")
+
+    geo.mask_encoder.mask_downsampler.load_state_dict(usable, strict=False)
+    missing = [k for k in target if k not in usable]
+    extra = [k for k in patch if k not in usable]
+    n = sum(v.numel() for v in usable.values())
+    n_total = sum(v.numel() for v in target.values())
+    print(f"  Mask encoder initialised from {patch_path}: "
+          f"{len(usable)}/{len(target)} tensors, "
+          f"{n/1e3:.1f}k/{n_total/1e3:.1f}k params reused")
+    if missing:
+        print(f"    [warn] {len(missing)} tensors keep random init: {missing}")
+    if extra:
+        print(f"    [info] {len(extra)} patch tensors unused (deeper layers): {len(extra)} skipped")
+
+
 def build_sam3_image_model(
     bpe_path=None,
     device="cuda" if torch.cuda.is_available() else "cpu",
@@ -654,6 +784,9 @@ def build_sam3_image_model(
     share_mlp_params=False,
     use_margin_loss=False,
     use_infonce_loss=False,
+    enable_mask_prompt=False,
+    mask_encoder_init=None,
+    mask_total_stride=8,
 ):
     """
     Build SAM3 image model.
@@ -674,6 +807,17 @@ def build_sam3_image_model(
         share_mlp_params: Whether to share MLP parameters
         use_margin_loss: Whether to use margin loss
         use_infonce_loss: Whether to use InfoNCE loss
+        enable_mask_prompt: Restore the SAM3 mask-as-geometry-prompt branch
+            (dropped in the released SAM3-I build); weights are newly initialised
+            because the checkpoint has no mask-branch tensors.
+        mask_encoder_init: Optional path to a pre-trained mask-encoder patch
+            (produced by ``scripts/extract_sam3_mask_encoder.py`` from the SAM3
+            tracker). When given, the ``mask_downsampler`` tensors are loaded
+            from it instead of being left at PyTorch's default init. Requires
+            ``enable_mask_prompt=True``.
+        mask_total_stride: Downsampling factor applied to the 288x288 mask
+            prompt. 16 -> 18x18 (324 tokens), 8 -> 36x36 (1296 tokens, default).
+            See ``_create_geometry_encoder`` for the resolution trade-off.
     
     Returns:
         Sam3Image model instance
@@ -716,7 +860,10 @@ def build_sam3_image_model(
     transformer = _create_sam3_transformer(adapter_config=cfg.adapter_dict)
     dot_prod_scoring = _create_dot_product_scoring()
     segmentation_head = _create_segmentation_head(cfg.compile_mode) if cfg.enable_segmentation else None
-    input_geometry_encoder = _create_geometry_encoder()
+    input_geometry_encoder = _create_geometry_encoder(
+        enable_mask_prompt=enable_mask_prompt,
+        mask_total_stride=mask_total_stride,
+    )
 
     if cfg.enable_inst_interactivity:
         tracker_base = build_tracker(apply_temporal_disambiguation=False)
@@ -743,6 +890,10 @@ def build_sam3_image_model(
 
     # ---- 3. Load weights ----
     load_checkpoint(model, cfg)
+
+    # ---- 3b. Optional: seed the mask-prompt encoder from SAM3's tracker ----
+    if mask_encoder_init is not None:
+        _load_mask_encoder_init(model, mask_encoder_init)
 
     # ---- 4. Device and mode ----
     if device == "cuda":

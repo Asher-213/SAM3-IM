@@ -269,6 +269,24 @@ class COCO_FROM_JSON:
             )
             query["inst_query_text"] = image_info["text_inst_input"]
             query["object_ids_output"] = cur_ann_ids
+            # --- Stage1-edit: 透传 image 级的几何提示 ---
+            # build_edit_dataset.py 会把“残缺 mask 的外接框”写成 image_info["input_box"]
+            # （COCO 风格的归一化 [x, y, w, h]）。dataset 侧会做 xywh->xyxy 并乘回像素尺寸。
+            # 原版 SAM3-I 的这条通路始终为 None，所以几何分支实际上从未被训练过。
+            if image_info.get("input_box") is not None and len(image_info["input_box"]) > 0:
+                query["input_box"] = image_info["input_box"]
+                query["input_box_label"] = image_info.get(
+                    "input_box_label", [1] * (len(image_info["input_box"]) // 4)
+                )
+            # --- Stage1-edit: 透传 image 级 dense mask 几何提示 ---
+            # build_edit_dataset.py --save_prompt_mask 会把残缺 mask 的 RLE 写进
+            # edit_meta.prompt_mask_rle；这里原样交给 dataset 解码成 HxW 二值 tensor，
+            # 最终进入 geometry_encoder 的 mask 分支（而不是 box 分支）。
+            _mask_prompt = image_info.get("input_mask")
+            if _mask_prompt is None:
+                _mask_prompt = (image_info.get("edit_meta") or {}).get("prompt_mask_rle")
+            if _mask_prompt is not None:
+                query["input_mask"] = _mask_prompt
             queries.append(query)
         # print('@'*100)
         # print(queries, annotations)

@@ -70,6 +70,7 @@ CATEGORY_TO_STAGE = {
     "concept": "0_0",
     "simple": "1_1",
     "complex": "1_2",
+    "stage3": "3",
 }
 
 # Default inference parameters
@@ -143,12 +144,16 @@ class SAM3Dataset(Dataset):
             img = self.images[ann["image_id"]]
             text_input = img["text_inst_input"]
 
-            if "concept" in self.categories:
-                for concept in text_input.get("concept", []):
-                    self.query_items.append(QueryItem(
-                        ann["id"], ann["image_id"], img["file_name"],
-                        concept, "concept", img["width"], img["height"],
-                    ))
+            if "stage3" in self.categories:
+                ti = {
+                    "concept": text_input.get("concept", []),
+                    "simple_query": text_input.get("simple_query", []),
+                    "complex_query": text_input.get("complex_query", []),
+                }
+                self.query_items.append(QueryItem(
+                    ann["id"], ann["image_id"], img["file_name"],
+                    ti, "stage3", img["width"], img["height"],
+                ))
 
             if "simple" in self.categories:
                 sq = text_input.get("simple_query", [])
@@ -220,7 +225,14 @@ def process_batch(output, batch, query_items, postprocessor):
       Compatible with both metrics_005.py (1to1) and metrics_decouple.py (1toAll/1toN).
     """
     results = []
-    processed = postprocessor.process_results(output, batch.find_metadatas)
+    if isinstance(output, list):
+        processed = {}
+        for stage_output in output:
+            processed.update(
+                postprocessor.process_results(stage_output, batch.find_metadatas)
+            )
+    else:
+        processed = postprocessor.process_results(output, batch.find_metadatas)
 
     for idx, qi in enumerate(query_items):
         metadata = batch.find_metadatas[0]
@@ -392,7 +404,7 @@ def main():
     parser.add_argument("--num_workers", type=int, default=2, help="Number of DataLoader workers (default: 2)")
     parser.add_argument("--gpus", default=None, help="GPU list, e.g. '0,1,2,3' (default: all)")
     parser.add_argument("--detection_threshold", type=float, default=0.5, help="Detection threshold (default: 0.5)")
-    parser.add_argument("--categories", nargs="+", choices=["concept", "simple", "complex"], default=["simple"],
+    parser.add_argument("--categories", nargs="+", choices=["concept", "simple", "complex", "stage3"], default=["simple"],
                         help="Inference categories: concept / simple / complex (default: simple)")
     parser.add_argument("--keep_top1", action="store_true", default=False,
                         help="Keep only the highest-score prediction per item")

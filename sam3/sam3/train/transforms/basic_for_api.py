@@ -235,6 +235,11 @@ def resize(datapoint, index, size, max_size=None, square=False, v2=False):
                 dtype=torch.float32,
             )
             query.input_points = scaled_points
+        # dense mask 几何提示必须与图像走完全相同的几何变换，否则位置会偏
+        if query.image_id == index and getattr(query, "input_mask", None) is not None:
+            query.input_mask = F.resize(
+                query.input_mask[None, None].float(), size
+            ).squeeze()
 
     h, w = size
     datapoint.images[index].size = (h, w)
@@ -297,6 +302,13 @@ def pad(datapoint, index, padding, v2=False):
                     obj.segment = F.pad(obj.segment, tuple(padding))
 
     for query in datapoint.find_queries:
+        if getattr(query, "input_mask", None) is not None and query.image_id == index:
+            m = query.input_mask[None, None].float()
+            if len(padding) == 2:
+                m = F.pad(m, (0, 0, padding[0], padding[1]))
+            else:
+                m = F.pad(m, tuple(padding))
+            query.input_mask = m.squeeze()
         if query.semantic_target is not None:
             if v2:
                 if len(padding) == 2:

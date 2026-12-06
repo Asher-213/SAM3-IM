@@ -1,0 +1,42 @@
+{
+  "config": "configs/sam3i/corrective_s1",
+  "split": "val",
+  "started_at": "2026-11-23 15:48:57",
+  "S0_env": {
+    "cwd": "D:\\Desktop\\SAM3-I\\sam3",
+    "torch": "2.10.0+cu128",
+    "cuda_available": true,
+    "gpu_count": 1,
+    "resolution": 1008,
+    "inst_stage": "1_1",
+    "mask_total_stride": 8,
+    "enable_mask_prompt": true,
+    "gpu0": "NVIDIA GeForce RTX 4060 Laptop GPU 8.0 GiB"
+  },
+  "S1_data": {
+    "len": 2379,
+    "batch": 1
+  },
+  "S2_model": {
+    "total_params_m": 1154.223,
+    "trainable_params_m": 313.7125,
+    "trainable_tensors": 1106,
+    "trainable_groups_m": {
+      "backbone.language_backbone.adapter": 312.0952,
+      "geometry_encoder.mask_encoder": 0.0267,
+      "transformer.encoder.adapter": 0.5979,
+      "decoder.layers.*.adapter": 0.5979,
+      "segmentation_head.mask_predictor_adapter*": 0.3948
+    },
+    "mask_downsampler": "SimpleMaskDownSampler",
+    "mask_total_stride": 8,
+    "mask_interp_size": [
+      288,
+      288
+    ],
+    "mask_grid": 36,
+    "mask_tokens": 1296,
+    "orphan_text_encoder": null
+  },
+  "finished_at": "2026-11-23 15:50:16"
+}

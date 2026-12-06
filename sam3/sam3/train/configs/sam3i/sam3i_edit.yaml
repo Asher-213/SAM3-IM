@@ -1,0 +1,182 @@
+# @package _global_
+# ============================================================================
+# Stage 1 (self-supervised instruction revision) 训练配置
+# ----------------------------------------------------------------------------
+# 目标：f(image, GeometryPrompt(残缺mask的外接框), TextPrompt(修正指令)) -> 完整 mask
+#
+# 关键设计：
+#   * inst_stage 复用 "1_1"：文本走 simple_query 槽 + adapter（text_type=2），
+#     几何提示走 input_box -> geometric_prompt。不新增模型分支、不加 Memory。
+#   * 数据来自 scripts/build_edit_dataset.py 构造的 EditRefCOCO。
+#
+# 用法：
+#   CONFIG=configs/sam3i/sam3i_edit bash run.sh train
+# 单卡（本机 4060 8GB 只能跑 batch=1，建议至少 24GB 显卡做正式训练）：
+#   CONFIG=configs/sam3i/sam3i_edit NPROC=1 bash run.sh train
+# ============================================================================
+defaults:
+  - base
+  - _self_
+
+paths:
+  experiment_log_dir: ./outputs/logs/sam3i_edit
+  # 与 base.yaml 同样的“共享图像目录”机制，Edit 数据集沿用 RefCOCO 的 COCO2014 图片
+  img_folder_EditRefCOCO: ${paths.sam3i_image_root}/coco2014/
+
+sam3i_datasets_train:
+  num_images: null
+  train_transforms:
+    - _target_: sam3.train.transforms.basic_for_api.ComposeAPI
+      transforms:
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterCrowds
+        # 几何提示是“残缺 mask 的外接框”，加一点抖动让模型不迷信框的精度；
+        # 抖动幅度比原版小，因为这里的框承载的是“已分割区域的形状提示”。
+        - _target_: sam3.train.transforms.point_sampling.RandomizeInputBbox
+          box_noise_std: 0.05
+          box_noise_max: 8
+        - _target_: sam3.train.transforms.segmentation.DecodeRle
+        - _target_: sam3.train.transforms.basic_for_api.RandomResizeAPI
+          sizes:
+            _target_: sam3.train.transforms.basic.get_random_resize_scales
+            size: ${scratch.resolution}
+            min_size: 480
+            rounded: false
+          max_size:
+            _target_: sam3.train.transforms.basic.get_random_resize_max_size
+            size: ${scratch.resolution}
+          square: true
+          consistent_transform: ${scratch.consistent_transform}
+        - _target_: sam3.train.transforms.basic_for_api.PadToSizeAPI
+          size: ${scratch.resolution}
+          consistent_transform: ${scratch.consistent_transform}
+        - _target_: sam3.train.transforms.basic_for_api.ToTensorAPI
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+        - _target_: sam3.train.transforms.basic_for_api.NormalizeAPI
+          mean: ${scratch.train_norm_mean}
+          std: ${scratch.train_norm_std}
+        - _target_: sam3.train.transforms.filter_query_transforms.FlexibleFilterFindGetQueries
+          query_filter:
+            _target_: sam3.train.transforms.filter_query_transforms.FilterEmptyTargets
+
+scratch:
+  max_data_epochs: 20
+  # 单卡小显存调小一点；正式训练可按显存放大
+  num_train_workers: 4
+
+trainer:
+  inst_stage: "1_1"
+  max_epochs: 20
+  val_epoch_freq: 1
+  data:
+    train:
+      dataset:
+        datasets:
+          - _target_: sam3.train.data.sam3_image_dataset.Sam3ImageDataset
+            limit_ids: ${sam3i_datasets_train.num_images}
+            transforms: ${sam3i_datasets_train.train_transforms}
+            load_segmentation: ${scratch.enable_segmentation}
+            max_ann_per_img: 500000
+            multiplier: 1
+            max_train_queries: 50000
+            max_val_queries: 50000
+            training: true
+            use_caching: false
+            img_folder: ${paths.img_folder_EditRefCOCO}
+            ann_file: ${paths.sam3i_datasets_root}/EditRefCOCO/sam3i_train.json
+      shuffle: true
+      batch_size: ${scratch.train_batch_size}
+      num_workers: ${scratch.num_train_workers}
+      pin_memory: true
+      drop_last: true
+      collate_fn: ${scratch.collate_fn}
+    val:
+      dataset:
+        datasets:
+          - _target_: sam3.train.data.sam3_image_dataset.Sam3ImageDataset
+            limit_ids: ${sam3i_datasets_train.num_images}
+            load_segmentation: ${scratch.enable_segmentation}
+            coco_json_loader:
+              _target_: sam3.train.data.coco_json_loaders.COCO_FROM_JSON
+              include_negatives: true
+              category_chunk_size: 2
+              _partial_: true
+            img_folder: ${paths.img_folder_EditRefCOCO}
+            ann_file: ${paths.sam3i_datasets_root}/EditRefCOCO/sam3i_val.json
+            transforms: ${sam3i_datasets_train.val_transforms}
+            max_ann_per_img: 100000
+            multiplier: 1
+            training: false
+      shuffle: false
+      batch_size: ${scratch.val_batch_size}
+      num_workers: ${scratch.num_val_workers}
+      pin_memory: true
+      drop_last: false
+      collate_fn: ${scratch.collate_fn_val}
+
+  model:
+    _target_: sam3.model_builder.build_sam3_image_model
+    bpe_path: ${paths.bpe_path}
+    # ★ Stage1 从这里初始化：先预热好的 SAM3-I Stage3，再学“按几何提示修正”
+    #   想做“从 SAM3 base 直接学”的对照实验，把下面一行注释掉即可
+    # ★ 相对路径的基准是【当前工作目录】，不是本文件所在目录。
+    #   train.sh 会先 cd 到 sam3/ 再启动 python，所以这里必须用 ../ 回到项目根，
+    #   否则会去找 sam3/checkpoints/checkpoint.pt（不存在）。
+    #   云服务器上目录结构不同时，用环境变量覆盖：
+    #     export SAM3I_CKPT=/your/path/checkpoint.pt
+    checkpoint_path: ${oc.env:SAM3I_CKPT,../checkpoints/checkpoint.pt}
+    eval_mode: false
+    inst_stage: ${trainer.inst_stage}
+    enable_segmentation: ${scratch.enable_segmentation}
+    adapter_config: {
+                      "adapter_dim": 64,
+                      "adapter_heads": 4,
+                      "adapter_scale": 1.0,
+                    }
+    copy_adapter: true
+    # ★ 把 SAM3 的 mask 几何提示通道接回来。
+    #   发布版把这条链路整条剪掉了（构造时没传 mask_encoder、forward 没传 mask、
+    #   checkpoint 里 19 个 mask 分支张量全缺）。
+    #   true  = 用 dense mask（edit_meta.prompt_mask_rle）作为几何提示 —— 推荐
+    #   false = 退回 box 代理（只用 input_box），作为 warmup 对照
+    enable_mask_prompt: true
+    # ★ mask 编码器的初始化来源。
+    #   SAM3-I 的 checkpoint 里没有这块权重，随机初始化实测会让输出劣化 ~50%
+    #   （Intro 3.3.3 的 random 档）。这里用 SAM3 tracker 里那份**被真实训练过**的
+    #   mask downsampler（18 张量 / 224.1k 参数）做起点，比随机稳得多。
+    #   生成方式：python scripts/extract_sam3_mask_encoder.py --sam3_pt sam3.pt \
+    #                 --out checkpoints/sam3_mask_encoder.pt
+    #   留空或用 null 则退回 PyTorch 默认初始化。
+    #   同样受 cwd 影响，用 ../ 指回项目根；可用 SAM3I_MASK_ENCODER 覆盖。
+    mask_encoder_init: ${oc.env:SAM3I_MASK_ENCODER,../checkpoints/sam3_mask_encoder.pt}
+    # ★ mask token 网格分辨率（mask 输入固定 288x288，网格 = 288 / stride）。
+    #   16 -> 18x18 =  324 token，1 token 覆盖原图 56px
+    #    8 -> 36x36 = 1296 token，1 token 覆盖原图 28px  ← 默认
+    #   数据里最小的缺陷是 E9 的 15px 带、E8 的 40px 带：stride 16 下 15px 缺陷
+    #   占不到 1 个 token，原理上看不见；stride 8 才勉强覆盖。
+    #   代价是 decoder cross-attention 的 K/V 长度从 ~356 涨到 ~1330。
+    #   注意：stride 8 时最后一层 1x1 投影无法从 sam3.pt 复用（形状不同），
+    #   该层 16.4k 参数为随机初始化，前 3 层下采样（10.3k）仍复用预训练权重。
+    #   切回 16 做对照时，18 个张量全部复用。
+    mask_total_stride: 8
+
+  meters:
+    val:
+      sam3i_datasets:
+        detection:
+          _target_: sam3.eval.coco_writer.PredictionDumper
+          iou_type: "bbox"
+          dump_dir: ${launcher.experiment_log_dir}/dumps/sam3i_datasets/edit
+          merge_predictions: true
+          postprocessor: ${scratch.original_box_postprocessor}
+          gather_pred_via_filesys: ${scratch.gather_pred_via_filesys}
+          maxdets: 100
+          pred_file_evaluators:
+            - _target_: sam3.eval.coco_eval_offline.CocoEvaluatorOfflineWithPredFileEvaluators
+              gt_path:
+                - ${paths.sam3i_datasets_root}/EditRefCOCO/sam3i_val.json
+              tide: false
+              iou_type: "bbox"

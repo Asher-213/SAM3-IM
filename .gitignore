@@ -1,0 +1,77 @@
+# ============================================================
+# SAM3-I 仓库忽略规则
+#
+# 原则：权重 / 数据 / 日志 / 缓存 一律不进 git。
+#   GitHub 单文件硬上限 100MB，超过直接拒收；
+#   仓库建议控制在 1GB 以内，单次 push 上限 2GB。
+#   注意：5GB 级的 .pt 一旦提交进历史，git rm 也删不掉，
+#   必须 filter-repo 重写历史 + force push 才能清。
+#
+# 路径带前导 / 的表示只匹配仓库根目录，避免误伤
+# sam3/sam3/train/data/ 这类深层同名目录。
+# ============================================================
+
+# ---- 权重与检查点 ----
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+checkpoints/*
+!checkpoints/sam3_mask_encoder.pt
+sam3/outputs/
+/outputs/
+/runs/
+
+# ---- 数据 ----
+/data/
+/data_r3*/
+/images*/
+/Stage1_data*
+*.zip
+*.tar
+*.tar.gz
+*.7z
+
+# ---- 训练与作业日志 ----
+slurm-*.out
+probe-*.out
+sweep-*.out
+big_*.out
+big-e*-*.out
+test24-*.out
+*.log
+nohup.out
+core.*
+
+# ---- Python 缓存与打包 ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+/build/
+/dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- 本地试验产物 ----
+test/images/
+test/images_probe/
+test/probe_*/
+test/visualizations/
+test/_montage.png
+sam3/reports/
+
+# ---- 临时对比清单（make_manifest.sh 生成）----
+_manifest*.txt
+manifest*.txt
+
+# ---- 编辑器 / 系统 / 工具 ----
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+# ---- 例外：报告必须进仓库（体积极小、复现价值高）----
+!reports/*.json

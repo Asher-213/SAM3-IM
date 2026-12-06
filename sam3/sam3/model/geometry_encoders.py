@@ -409,6 +409,13 @@ class Prompt:
             point_labels=(
                 None if self.point_labels is None else self.point_labels.clone()
             ),
+            # NOTE: the original implementation dropped the mask prompt here, which
+            # silently turns a mask-conditioned call into an unconditioned one.
+            mask_embeddings=(
+                None if self.mask_embeddings is None else self.mask_embeddings.clone()
+            ),
+            mask_mask=None if self.mask_mask is None else self.mask_mask.clone(),
+            mask_labels=None if self.mask_labels is None else self.mask_labels.clone(),
         )
 
 
@@ -809,6 +816,11 @@ class SequenceGeometryEncoder(nn.Module):
                 final_embeds, final_mask, boxes_embeds, boxes_mask
             )
 
+        # mask token 与 box/point token 并入同一条序列，一起经过 final_proj 与融合层。
+        # 原版对"纯 mask 提示"在这里 early return，结果 mask token 完全跳过
+        # final_proj + norm，量纲与 box token 不一致（concat 后进 cross-attention
+        # 会被数值大的一方主导），并且融合层的 3 个 transformer 层拿不到梯度。
+        # 改成并入序列后统一投影：masks 为 None 时行为与原版完全一致。
         if masks is not None and self.mask_encoder is not None:
             masks_embed, masks_mask = self._encode_masks(
                 masks=masks,
@@ -816,8 +828,9 @@ class SequenceGeometryEncoder(nn.Module):
                 mask_labels=masks_labels,
                 img_feats=img_feats,
             )
-            if points.size(0) == boxes.size(0) == 0:
-                return masks_embed, masks_mask
+            final_embeds, final_mask = concat_padded_sequences(
+                final_embeds, final_mask, masks_embed, masks_mask
+            )
         bs = final_embeds.shape[1]
         assert final_mask.shape[0] == bs
         if self.cls_embed is not None:
@@ -842,9 +855,6 @@ class SequenceGeometryEncoder(nn.Module):
                     act_ckpt_enable=self.training and self.use_act_ckpt,
                 )
             final_embeds = self.encode_norm(final_embeds)
-        # Finally, concat mask embeddings if any
-        if masks is not None and self.mask_encoder is not None:
-            final_embeds, final_mask = concat_padded_sequences(
-                final_embeds, final_mask, masks_embed, masks_mask
-            )
+        # mask token 已在前面并入 final_embeds，随 box/point 一起走完了
+        # final_proj、cls 与融合层，这里不再单独 concat。
         return final_embeds, final_mask

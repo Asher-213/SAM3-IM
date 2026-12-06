@@ -1,0 +1,156 @@
+{
+"images": [
+{
+"id": 1,
+"file_name": "1.jpg",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["boy"],
+"simple_query": ["the boy in the far left"],
+"complex_query": ["the boy in the far left who is wearing a red shirt"]
+}
+},
+{
+"id": 2,
+"file_name": "2.jpg",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["boy"],
+"simple_query": ["the boy in the far right"],
+"complex_query": ["Find the boy in the far right who is wearing glasses"]
+}
+},
+{
+"id": 3,
+"file_name": "3.jpg",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["tail light"],
+"simple_query": ["the tail light"],
+"complex_query": ["Find the tail light beside the rear wheel"]
+}
+},
+{
+"id": 4,
+"file_name": "4.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["eagle"],
+"simple_query": ["the eagle beside the fox"],
+"complex_query": ["Find the eagle with yellow mouth beside the fox"]
+}
+},
+{
+"id": 5,
+"file_name": "5.jpg",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["bread"],
+"simple_query": ["the long bread inside the paper bag"],
+"complex_query": ["Find the long bread inside the third paper bag from the left"]
+}
+},
+{
+"id": 6,
+"file_name": "6.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["statue"],
+"simple_query": ["the statue on the left"],
+"complex_query": ["the statue on the left with its hand raised"]
+}
+},
+{
+"id": 7,
+"file_name": "7.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["branch"],
+"simple_query": ["the horizontal branch"],
+"complex_query": ["the horizontal branch that a crane is standing on"]
+}
+},
+{
+"id": 8,
+"file_name": "8.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["person"],
+"simple_query": ["the person wearing white"],
+"complex_query": ["find the person wearing white and riding a camel"]
+}
+},
+{
+"id": 9,
+"file_name": "9.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["boy"],
+"simple_query": ["the boy wearing red"],
+"complex_query": ["find the boy wearing red and holding a white bag"]
+}
+},
+{
+"id": 10,
+"file_name": "10.png",
+"width": 1280,
+"height": 720,
+"text_inst_input": {
+"concept": ["dog"],
+"simple_query": ["the dog on the ground"],
+"complex_query": ["find the dog following the person on the ground"]
+}
+}
+],
+"annotations": [
+{
+"id": 1,
+"image_id": 1
+},
+{
+"id": 2,
+"image_id": 2
+},
+{
+"id": 3,
+"image_id": 3
+},
+{
+"id": 4,
+"image_id": 4
+},
+{
+"id": 5,
+"image_id": 5
+},
+{
+"id": 6,
+"image_id": 6
+},
+{
+"id": 7,
+"image_id": 7
+},
+{
+"id": 8,
+"image_id": 8
+},
+{
+"id": 9,
+"image_id": 9
+},
+{
+"id": 10,
+"image_id": 10
+}
+]
+}

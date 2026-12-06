@@ -1,0 +1,21 @@
+{
+  "config": "configs/sam3i/corrective_s1",
+  "split": "val",
+  "started_at": "2026-11-24 16:27:49",
+  "S0_env": {
+    "cwd": "D:\\Desktop\\SAM3-I\\sam3",
+    "torch": "2.10.0+cu128",
+    "cuda_available": true,
+    "gpu_count": 1,
+    "resolution": 1008,
+    "inst_stage": "1_1",
+    "mask_total_stride": 8,
+    "enable_mask_prompt": true,
+    "gpu0": "NVIDIA GeForce RTX 4060 Laptop GPU 8.0 GiB"
+  },
+  "S1_data": {
+    "len": 2312,
+    "batch": 2
+  },
+  "finished_at": "2026-11-24 16:27:49"
+}
